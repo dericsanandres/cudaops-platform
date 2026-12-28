@@ -4,9 +4,44 @@ Source by dericsanandres. Imported from [cuda-loglab at `bc2c0b3`](https://githu
 
 When does a laptop GPU beat a CPU at investigating infrastructure logs?
 
-CUDA LogLab is a personal experiment in local log analysis. The first benchmark will compare DuckDB on the CPU with RAPIDS cuDF on an NVIDIA GeForce RTX 5060 Laptop GPU with 8 GB of VRAM.
+CUDA LogLab compares DuckDB on the CPU with RAPIDS cuDF on the GPU using the same synthetic HTTP logs. The target machine has an NVIDIA GeForce RTX 5060 Laptop GPU with 8 GB of VRAM.
 
-**Phase I is in planning.** This workstream contains the experiment design. There is no runnable benchmark or measured speedup yet.
+## Run the CPU baseline
+
+Use Python 3.12 on Linux or Ubuntu 24.04 under WSL2. From the platform root, create an isolated environment and keep generated files on the Linux filesystem. These examples use [uv](https://docs.astral.sh/uv/).
+
+```bash
+cd docs/workstreams/cuda-loglab
+export LOGLAB_HOME="$HOME/.local/share/cudaops-loglab"
+uv venv --python 3.12 "$LOGLAB_HOME/cpu"
+source "$LOGLAB_HOME/cpu/bin/activate"
+uv pip install -r requirements.txt
+python -m pytest -q -rs
+python -m loglab validate --engine cpu
+python -m loglab generate --size 100MB --seed 42
+python -m loglab benchmark --size 100MB --engine cpu
+python -m loglab report
+```
+
+Reuse existing inputs. Generation refuses to overwrite a dataset. Set the same `LOGLAB_HOME` in each shell. By default the CLI uses this workstream directory. Inputs live in `datasets/` and timestamped JSON runs in `results/`. The report command writes a Markdown summary beside the latest JSON run.
+
+## Compare with the GPU
+
+Check `nvidia-smi` inside WSL and confirm [RAPIDS compatibility](https://docs.rapids.ai/install/) with CUDA 13. From the same directory, use a separate environment and the existing input.
+
+```bash
+uv venv --python 3.12 "$LOGLAB_HOME/gpu"
+source "$LOGLAB_HOME/gpu/bin/activate"
+uv pip install -r requirements-gpu.txt
+python -m pytest -q -rs
+python -m loglab validate --engine both
+python -m loglab benchmark --size 100MB --engine both
+python -m loglab report
+```
+
+An unavailable GPU is reported as skipped (exit 2). Execution failures and mismatches return exit 1. Only matching answers qualify for a speedup calculation. Use `--engine gpu` for a standalone cuDF run. Try `--batch-mb 32` if GPU memory is tight. The default is 128 decimal MB, extended through the last complete line.
+
+To scale up, replace `100MB` in both generation and benchmarking commands with `500MB`, `1GB`, `5GB`, `10GB` or `20GB`. Generate one size at a time. Check free space on both the WSL and Windows disks. A custom seed must match across commands.
 
 ## The first investigation
 
@@ -20,6 +55,14 @@ Given the same synthetic JSON Lines files, both engines will answer three questi
 
 The first error is a lead for investigation. Establishing the cause requires more evidence.
 
+Each line is a JSON object. For example:
+
+```json
+{"timestamp":"2026-01-01T10:15:30.123Z","service":"payment","status":503,"error_code":"DB_TIMEOUT","latency_ms":1520}
+```
+
+The generator emits 250 events per simulated second. An hourly surge starts at payment and reaches api-gateway, auth, inventory and notification at one-minute intervals. Each timestamp is UTC with millisecond precision. The query counts HTTP 500–599 responses and ranks their application error codes by descending count, then alphabetically. Services without a 5xx response are omitted.
+
 ## Phase I benchmark
 
 | Step | Plan |
@@ -32,14 +75,24 @@ The first error is a lead for investigation. Establishing the cause requires mor
 
 Use batches for inputs that exceed available memory. Keep raw logs and generated datasets local. Publish only reproducible commands, synthetic examples and aggregate results.
 
-## First milestone
+## Reading the results
 
-- [ ] Define the JSON Lines fields and hand-check the expected answers for one small fixture.
-- [ ] Implement the DuckDB baseline.
-- [ ] Implement the cuDF version and verify that batching preserves the answers.
-- [ ] Run the comparison and publish the results.
+The runner checks the input once before starting a fresh process per engine. Each engine checks a hand-calculated example in one batch and one record at a time. The first measured run therefore uses an initialized engine and may benefit from the filesystem cache. Each timed run reopens and parses the dataset, groups records, transfers partial results to the host and merges the answers. A CPU/GPU median ratio above 1 means the GPU was faster.
 
-Later experiments may include custom CUDA kernels, an interactive timeline and offline investigation summaries. The benchmark will guide which ones are worth building.
+Memory samples are taken at approximately 10 ms intervals. RSS covers the engine process. VRAM covers the entire device including other applications. Short peaks can be missed.
+
+## Recorded 100 MB comparison
+
+On 2026-12-28, DuckDB 2.0.1 and cuDF 26.12.0 analyzed the same seed-42 dataset (100,000,045 bytes) under WSL2 with Python 3.12.3, an AMD Ryzen 7 260, 16 logical CPUs, 7.4 GiB of WSL RAM and an RTX 5060 Laptop GPU. All three answers matched across engines and batch sizes.
+
+| Engine | Batch target | First run | Median of five | Throughput | Peak RSS | Peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DuckDB | 32 MB | 0.5674 s | 0.2943 s | 339.76 MB/s | 695.3 MiB | — |
+| cuDF | 32 MB | 2.5060 s | 0.4002 s | 249.87 MB/s | 948.5 MiB | 1265.4 MiB |
+| DuckDB | 128 MB | 0.4519 s | 0.3071 s | 325.64 MB/s | 737.8 MiB | — |
+| cuDF | 128 MB | 0.4177 s | 0.2647 s | 377.81 MB/s | 1018.0 MiB | 1537.4 MiB |
+
+DuckDB had the lower median with four batches. cuDF had the lower median with one batch (1.16× CPU/GPU ratio). An earlier single-batch trial using automatic compression detection favored DuckDB (0.75×). The winner varied between trials, so these results leave the crossover size open. Sizes above 100 MB remain untested.
 
 ## License
 

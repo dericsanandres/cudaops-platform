@@ -12,4 +12,6 @@ Keep generated inputs in `datasets/` and raw benchmark output in `results/`. Bot
 
 Check both implementations against known answers before comparing timings. Include a case where one service and minute span two batches. Report the engine actually used and record unavailable GPU checks as skipped.
 
-This workstream currently contains documentation only. Run `git diff --check` for unstaged edits and `git diff --cached --check` for staged edits. Add verified setup, test and benchmark commands here as the implementation lands.
+From this directory, use the [setup instructions](README.md) and run `python -m pytest -q -rs` and `python -m loglab validate --engine cpu`. Repeat validation with `--engine both` in the GPU environment. Keep the CPU environment usable without RAPIDS.
+
+Generate the seed-42 input once with `python -m loglab generate --size 100MB --seed 42`. Run `python -m loglab benchmark --size 100MB --engine cpu` and `python -m loglab report`. Check `git diff --check` and `git diff --cached --check` before delivery.

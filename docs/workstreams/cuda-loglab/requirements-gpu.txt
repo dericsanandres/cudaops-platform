@@ -1,0 +1,3 @@
+-r requirements.txt
+cudf-cu13==26.12.0
+cupy-cuda13x==14.3.0

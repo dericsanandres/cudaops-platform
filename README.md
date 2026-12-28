@@ -87,7 +87,7 @@ CUDA achieved a **1.26× median speedup**, while its measured p95 was slower tha
 
 ## CUDA LogLab
 
-[CUDA LogLab](docs/workstreams/cuda-loglab/README.md) is a planned local benchmark that compares DuckDB on the CPU with RAPIDS cuDF on the GPU for infrastructure log analysis.
+[CUDA LogLab](docs/workstreams/cuda-loglab/README.md) benchmarks infrastructure log analysis on synthetic data. Run the DuckDB baseline on a CPU or compare it with RAPIDS cuDF on a compatible NVIDIA GPU.
 
 ## Quick start and API example
 
