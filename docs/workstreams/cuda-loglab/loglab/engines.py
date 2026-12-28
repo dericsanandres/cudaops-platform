@@ -3,22 +3,28 @@
 import io
 import json
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .fixture import EXPECTED, fixture
 
 
-def batches(path, batch_bytes):
+def batches(path, batch_bytes, annotate=nullcontext):
     with path.open("rb") as stream:
-        while chunk := stream.read(batch_bytes):
-            if not chunk.endswith(b"\n"):
-                chunk += stream.readline()
+        while True:
+            with annotate("loglab.read"):
+                chunk = stream.read(batch_bytes)
+                if not chunk:
+                    return
+                if not chunk.endswith(b"\n"):
+                    chunk += stream.readline()
             yield chunk
 
 
 class DuckDB:
     name = "duckdb"
+    annotate = nullcontext
 
     def __init__(self):
         import duckdb
@@ -46,7 +52,8 @@ class GPUUnavailable(RuntimeError):
 class CuDF:
     name = "cudf"
 
-    def __init__(self):
+    def __init__(self, annotate=nullcontext):
+        self.annotate = annotate
         try:
             import cupy
         except ImportError as exc:
@@ -75,18 +82,22 @@ class CuDF:
         self.version = cudf.__version__
 
     def partial(self, chunk):
-        frame = self.cudf.read_json(
-            io.BytesIO(chunk), lines=True, engine="cudf", compression=None,
-            dtype={"timestamp": "str", "service": "str", "error_code": "str",
-                   "status": "int32", "latency_ms": "int64"},
-        )
-        errors = frame[frame.status.between(500, 599)]
-        if not len(errors):
-            return []
-        errors["minute"] = errors.timestamp.str.slice(0, 16)
-        keys = ["service", "minute", "error_code"]
-        grouped = errors.groupby(keys).agg({"status": "count", "timestamp": "min"})
-        columns = grouped.reset_index()[keys + ["status", "timestamp"]].to_arrow().to_pydict()
+        with self.annotate("loglab.json"):
+            frame = self.cudf.read_json(
+                io.BytesIO(chunk), lines=True, engine="cudf", compression=None,
+                dtype={"timestamp": "str", "service": "str", "error_code": "str",
+                       "status": "int32", "latency_ms": "int64"},
+            )
+        with self.annotate("loglab.aggregate"):
+            errors = frame[frame.status.between(500, 599)]
+            if not len(errors):
+                return []
+            errors["minute"] = errors.timestamp.str.slice(0, 16)
+            keys = ["service", "minute", "error_code"]
+            grouped = errors.groupby(keys).agg({"status": "count", "timestamp": "min"})
+            result = grouped.reset_index()[keys + ["status", "timestamp"]]
+        with self.annotate("loglab.to_host"):
+            columns = result.to_arrow().to_pydict()
         return zip(*columns.values())
 
 
@@ -94,11 +105,13 @@ def analyze(engine, path, batch_bytes):
     counts = Counter()
     codes = Counter()
     first = {}
-    for chunk in batches(path, batch_bytes):
-        for service, minute, code, count, earliest in engine.partial(chunk):
-            counts[service, minute] += count
-            codes[code] += count
-            first[service] = min(first.get(service, earliest), earliest)
+    for chunk in batches(path, batch_bytes, engine.annotate):
+        partial = engine.partial(chunk)
+        with engine.annotate("loglab.merge"):
+            for service, minute, code, count, earliest in partial:
+                counts[service, minute] += count
+                codes[code] += count
+                first[service] = min(first.get(service, earliest), earliest)
     if isinstance(engine, CuDF):
         engine.device.synchronize()
     ranking = sorted(codes, key=lambda code: (-codes[code], code))

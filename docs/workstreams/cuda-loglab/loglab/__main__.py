@@ -4,8 +4,9 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .benchmark import benchmark, report
+from .benchmark import benchmark, profile_gpu, report
 from .data import SIZES, check_input, generate
+from .engines import GPUUnavailable
 
 
 def main():
@@ -14,13 +15,15 @@ def main():
     create = commands.add_parser("generate")
     validate = commands.add_parser("validate")
     run = commands.add_parser("benchmark")
+    profile = commands.add_parser("profile", help="Run a checked cuDF pass under Nsight Systems")
     commands.add_parser("report")
-    for command in (create, run):
+    for command in (create, run, profile):
         command.add_argument("--size", choices=SIZES, default="100MB")
         command.add_argument("--seed", type=int, default=42)
     for command in (validate, run):
         command.add_argument("--engine", choices=["cpu", "gpu", "both"], default="cpu")
-    run.add_argument("--batch-mb", type=int, default=128)
+    for command in (run, profile):
+        command.add_argument("--batch-mb", type=int, default=128)
     args = parser.parse_args()
     home = Path(os.environ.get("LOGLAB_HOME", Path(__file__).resolve().parents[1]))
     results = home / "results"
@@ -49,6 +52,14 @@ def main():
         check_input(path)
         if not size <= path.stat().st_size < size + 1024:
             parser.error(f"Unexpected size for {path.name}. Check for truncation.")
+
+    if args.command == "profile":
+        try:
+            profile_gpu(path, args.batch_mb * 10**6)
+        except GPUUnavailable as exc:
+            print(f"gpu skipped: {exc}")
+            return 2
+        return 0
 
     result = benchmark(args.engine, path, getattr(args, "batch_mb", 128) * 10**6)
     if path:

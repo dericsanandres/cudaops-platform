@@ -175,6 +175,42 @@ In the earlier 20 GB sweep, DuckDB's five repeats fell from 281.45 to 63.03 seco
 
 In the 5 GB batch trials, the fastest and slowest 256 MB repeats both recorded zero Linux storage reads. Process CPU time rose from 13.48 to 45.72 seconds between those two samples. Storage reads alone cannot explain that spread. These counters cover the whole process and do not isolate CPU frequency, GPU clocks or individual parsing and transfer costs. Treat the batch choices as local observations.
 
+## Profile a GPU pass with Nsight Systems
+
+Use the GPU environment, a generated seed-42 input and [Nsight Systems](https://docs.nvidia.com/nsight-systems/UserGuide/) on the WSL path. Run from this workstream directory. The command below creates a new trace directory under the local results folder.
+
+```bash
+export LOGLAB_HOME="${LOGLAB_HOME:-$PWD}"
+mkdir -p "$LOGLAB_HOME/results"
+traces=$(mktemp -d "$LOGLAB_HOME/results/nsys-XXXXXX")
+nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite \
+  -o "$traces/loglab" python -m loglab profile --size 1GB --batch-mb 128
+nsys stats --report nvtx_sum,nvtx_kern_sum:base,cuda_gpu_kern_sum:base,cuda_gpu_mem_time_sum,cuda_api_sum \
+  "$traces/loglab.sqlite"
+```
+
+The `profile` command checks the input, verifies both engines on the fixture and computes a DuckDB reference with 128 MB batches. It checks a full cuDF warm-up before starting capture and checks the recorded pass afterward. Accept a trace only when both passes match. The `.nsys-rep` file opens in the Nsight Systems timeline. The SQLite export supports offline analysis.
+
+Use the `loglab.analysis` duration as the denominator for host stage percentages. Nested NVTX ranges overlap with their parents. GPU kernel and copy durations can overlap host work, so adding them to wall time would double-count work. Use the ordinary benchmark for speed comparisons.
+
+### Where the 1 GB pass spent time
+
+On 2026-12-28, Nsight Systems 2026.5.2 captured the seed-42 input on the same WSL2 laptop. The order was 128, 512, 512 and 128 MB. A documentation check overlapped the last capture, so a clean rerun replaces it below. All five captures and their warm-ups matched DuckDB.
+
+JSON ingestion occupied 59–63% of elapsed time and reading complete batches occupied 28–35%. The JSON range includes input wrapping, cuDF parsing, allocation, transfers and waits. The read range includes buffer allocation and cached file access. The table shows host ranges in milliseconds. The total also includes work outside those ranges, such as final synchronization and sorting.
+
+| Batch | Total | Read | JSON | Filter and group | Convert to host | Merge |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 MB | 3129.62 | 880.58 | 1979.02 | 157.01 | 23.22 | 6.87 |
+| 512 MB | 2827.46 | 899.79 | 1787.98 | 57.04 | 9.37 | 6.42 |
+| 512 MB | 2651.89 | 939.91 | 1575.92 | 58.80 | 6.74 | 6.39 |
+| 128 MB | 3384.94 | 1124.26 | 2006.09 | 142.18 | 21.96 | 6.95 |
+
+Across these four captures, GPU kernels totaled 378–413 ms per pass. Nsight attributed 99.0–99.4% of that kernel time to launches within `loglab.json`. Host-to-device copies totaled 124–158 ms, while device-to-host copies took about 1 ms or less. The small aggregated result was cheap to return.
+
+Each 128 MB pass made 2,056 calls each to `cudaMalloc` and `cudaFree`, compared with 514 each at 512 MB. Combined host time in those calls fell from about 1.05 s to 0.75–0.76 s. Those calls can include waits. The traces point to allocation reuse during ingestion as a candidate for a controlled experiment.
+
 ## License
 
 [MIT](LICENSE)

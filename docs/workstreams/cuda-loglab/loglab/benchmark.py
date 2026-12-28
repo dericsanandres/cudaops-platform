@@ -13,6 +13,35 @@ import psutil
 from .engines import CuDF, DuckDB, GPUUnavailable, analyze, verify
 
 
+def profile_gpu(path, batch_bytes):
+    """Capture one warmed analysis, excluding reference checks and CUDA startup."""
+    try:
+        import nvtx
+    except ImportError as exc:
+        raise GPUUnavailable("Install the GPU requirements for NVTX profiling") from exc
+
+    gpu = CuDF(annotate=nvtx.annotate)
+    cpu = DuckDB()
+    try:
+        verify(cpu)
+        expected = analyze(cpu, path, 128_000_000)
+    finally:
+        cpu.connection.close()
+    verify(gpu)
+    if analyze(gpu, path, batch_bytes) != expected:
+        raise ValueError("cuDF warm-up differed from DuckDB")
+
+    gpu.runtime.profilerStart()
+    try:
+        with nvtx.annotate("loglab.analysis"):
+            actual = analyze(gpu, path, batch_bytes)
+    finally:
+        gpu.runtime.profilerStop()
+    if actual != expected:
+        raise ValueError("Profiled cuDF answers differed from DuckDB")
+    print(f"cuDF {gpu.version} on {gpu.gpu} matched DuckDB {cpu.version} in both passes.")
+
+
 def storage_reads(process):
     # Linux distinguishes storage reads from bytes served by the page cache.
     if platform.system() != "Linux":
