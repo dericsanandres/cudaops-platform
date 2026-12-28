@@ -81,6 +81,8 @@ The runner checks the input once before starting a fresh process per engine. Eac
 
 Memory samples are taken at approximately 10 ms intervals. RSS covers the engine process. VRAM covers the entire device including other applications. Short peaks can be missed.
 
+Read the median alongside the fastest and slowest repeats. The JSON records each pass separately. Process CPU time sums work across threads and can exceed elapsed time. Linux storage reads count bytes the kernel attributes to the process fetching data from storage. A cached input can show zero bytes even when the engine parses the entire file. Reports omit counters unavailable on the host or absent from older runs.
+
 ## Recorded 100 MB comparison
 
 On 2026-12-28, DuckDB 2.0.1 and cuDF 26.12.0 analyzed the same seed-42 dataset (100,000,045 bytes) under WSL2 with Python 3.12.3, an AMD Ryzen 7 260, 16 logical CPUs, 7.4 GiB of WSL RAM and an RTX 5060 Laptop GPU. All three answers matched across engines and batch sizes.
@@ -130,6 +132,48 @@ for size in 100MB 500MB 1GB 5GB 10GB 20GB; do
   python -m loglab report || break
 done
 ```
+
+## Choosing a GPU batch size
+
+Start with **128 MB** on this laptop. On the 5 GB input it beat 512 MB in four of five rounds and used about half the sampled device memory. For the 1 GB input, 512 MB beat 128 MB in all five rounds and reduced median time by 4.3%. The larger setting is worth trying when that small gain justifies the extra memory.
+
+With the GPU environment active and the 1 GB seed-42 input available, run the larger batch size with:
+
+```bash
+python -m loglab benchmark --size 1GB --seed 42 --engine gpu --batch-mb 512
+python -m loglab report
+```
+
+### Batch trials on 2026-12-28
+
+These trials used the same laptop, software and seed as the full sweep. For each input, a single process checked the fixture, computed the DuckDB reference with 128 MB batches, then reused one cuDF engine across batch settings. All 42 GPU passes matched the reference. Each row excludes the first pass from the timing range and median. The peak includes all six passes.
+
+| Input | Batch | First (s) | Median (s) | Five repeats (s) | Device VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 GB | 64 MB | 4.620 | 4.326 | 3.776–4.506 | 1411 |
+| 1 GB | 128 MB | 3.692 | 3.353 | 3.259–7.351 | 1703 |
+| 1 GB | 256 MB | 3.486 | 3.292 | 3.060–3.438 | 2285 |
+| 1 GB | 512 MB | 3.633 | 3.209 | 2.443–3.714 | 3463 |
+| 5 GB | 128 MB | 39.744 | 19.994 | 14.370–43.225 | 1703 |
+| 5 GB | 256 MB | 46.864 | 36.596 | 13.911–43.615 | 2285 |
+| 5 GB | 512 MB | 40.518 | 27.797 | 20.514–44.287 | 3463 |
+
+Batch order varied between rounds to limit the effect of changes over time. To reproduce the order, call `loglab.benchmark.measure` once per entry using the same engine and multiply each MB value by 1,000,000. The first row is the initial pass per setting.
+
+| Round | 1 GB order (MB) | 5 GB order (MB) |
+| --- | --- | --- |
+| Initial | 64, 128, 256, 512 | 256, 128, 512 |
+| 1 | 128, 512, 64, 256 | 128, 256, 512 |
+| 2 | 256, 64, 512, 128 | 512, 256, 128 |
+| 3 | 64, 128, 256, 512 | 256, 512, 128 |
+| 4 | 512, 256, 128, 64 | 128, 512, 256 |
+| 5 | 128, 256, 512, 64 | 512, 128, 256 |
+
+### Timing variability
+
+In the earlier 20 GB sweep, DuckDB's five repeats fell from 281.45 to 63.03 seconds in consecutive runs before cuDF started. The fixed CPU-first order makes changing machine conditions a possible influence on the observed ratio.
+
+In the 5 GB batch trials, the fastest and slowest 256 MB repeats both recorded zero Linux storage reads. Process CPU time rose from 13.48 to 45.72 seconds between those two samples. Storage reads alone cannot explain that spread. These counters cover the whole process and do not isolate CPU frequency, GPU clocks or individual parsing and transfer costs. Treat the batch choices as local observations.
 
 ## License
 

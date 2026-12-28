@@ -61,7 +61,29 @@ def test_cpu_benchmark(tmp_path):
     assert len(result["engines"]["cpu"]["runs"]) == 6
     markdown = report(dict(result, seed=42))
     assert "Throughput" in markdown
+    assert "Process CPU time per repeat" in markdown
     assert "ratio" not in markdown
+
+
+def test_report_excludes_first_run_and_handles_missing_counters():
+    runs = [dict(seconds=n, rss=50, cpu_seconds=n * 2, read_bytes=0)
+            for n in (100, 3, 1, 4, 2, 5)]
+    record = dict(status="passed", runs=runs, engine="duckdb", version="test")
+    result = dict(bytes=10, seed=42, batch_bytes=20, python="3", system="test",
+                  cpu="test", threads=1, ram=100, engines={"cpu": record})
+    markdown = report(result)
+    assert "Median of five repeats 3.0000 s" in markdown
+    assert "Repeat range 1.0000–5.0000 s" in markdown
+    assert "Process CPU time per repeat 2.0000–10.0000 s" in markdown
+    assert "Linux storage reads per repeat 0–0 bytes" in markdown
+
+    for run in runs:
+        del run["cpu_seconds"]
+        del run["read_bytes"]
+    legacy = report(result)
+    assert "Repeat range 1.0000–5.0000 s" in legacy
+    assert "storage reads" not in legacy
+    assert "Process CPU time" not in legacy
 
 
 def test_mismatch_suppresses_speedup():
