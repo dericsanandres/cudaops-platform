@@ -1,0 +1,26 @@
+# Local data and captures
+/datasets/
+/results/
+*.log
+*.log.*
+*.jsonl
+*.ndjson
+*.parquet
+*.duckdb
+*.duckdb.*
+*.nsys-rep
+*.ncu-rep
+
+# Credentials and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local environments and build output
+.venv/
+__pycache__/
+.pytest_cache/
+/build/
