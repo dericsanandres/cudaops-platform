@@ -92,7 +92,44 @@ On 2026-12-28, DuckDB 2.0.1 and cuDF 26.12.0 analyzed the same seed-42 dataset (
 | DuckDB | 128 MB | 0.4519 s | 0.3071 s | 325.64 MB/s | 737.8 MiB | — |
 | cuDF | 128 MB | 0.4177 s | 0.2647 s | 377.81 MB/s | 1018.0 MiB | 1537.4 MiB |
 
-DuckDB had the lower median with four batches. cuDF had the lower median with one batch (1.16× CPU/GPU ratio). An earlier single-batch trial using automatic compression detection favored DuckDB (0.75×). The winner varied between trials, so these results leave the crossover size open. Sizes above 100 MB remain untested.
+DuckDB had the lower median with four batches. cuDF had the lower median with one batch (1.16× CPU/GPU ratio). An earlier single-batch trial using automatic compression detection favored DuckDB (0.75×). The winner varied between trials, so these results leave the crossover size open.
+
+## Full dataset sweep
+
+On 2026-12-28, the same laptop and software ran all six sizes with seed 42 and 128 MB batches. DuckDB ran first at each size. Both engines returned identical answers to all three queries at every size, including 9,269,918 HTTP 5xx responses at 20 GB.
+
+cuDF had the lower median at 100 MB, 5 GB and 20 GB. DuckDB led at 500 MB, 1 GB and 10 GB. The lead changed several times, so this sweep establishes no reliable crossover size.
+
+Each row covers one first run and five repeats. The range and median use the repeats. Throughput uses the actual byte count and median time. Memory columns show sampled peaks in MiB.
+
+| Input | Engine | First (s) | Median (s) | Repeat range (s) | MB/s | RSS | Device VRAM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 MB | DuckDB | 0.628 | 0.380 | 0.284–0.485 | 263.0 | 827.7 | — |
+| 100 MB | cuDF | 0.544 | 0.305 | 0.293–0.314 | 327.5 | 1015.4 | 1537.4 |
+| 500 MB | DuckDB | 1.928 | 1.322 | 1.171–1.810 | 378.3 | 905.0 | — |
+| 500 MB | cuDF | 1.777 | 2.040 | 1.963–2.568 | 245.1 | 1072.1 | 1703.4 |
+| 1 GB | DuckDB | 5.369 | 2.746 | 2.547–3.872 | 364.1 | 947.9 | — |
+| 1 GB | cuDF | 4.060 | 3.734 | 3.499–6.086 | 267.8 | 1073.1 | 1703.4 |
+| 5 GB | DuckDB | 47.388 | 40.377 | 38.248–42.550 | 123.8 | 973.7 | — |
+| 5 GB | cuDF | 50.873 | 32.298 | 31.025–45.638 | 154.8 | 1090.5 | 1703.4 |
+| 10 GB | DuckDB | 27.354 | 26.461 | 26.112–26.796 | 377.9 | 999.2 | — |
+| 10 GB | cuDF | 35.319 | 35.193 | 35.045–35.606 | 284.1 | 1109.4 | 1703.4 |
+| 20 GB | DuckDB | 328.105 | 181.431 | 63.027–281.449 | 110.2 | 1046.2 | — |
+| 20 GB | cuDF | 126.234 | 147.802 | 145.768–179.284 | 135.3 | 1074.1 | 1703.4 |
+
+The first 20 GB attempt ended when the terminal session stopped. The table uses a complete retry on the same input. cuDF's median was 1.23× faster by the CPU/GPU time ratio, but DuckDB's repeats ranged from 63 to 281 seconds. DuckDB also finished 10 GB sooner than 5 GB. The measurements do not isolate the cause of this variation.
+
+To reproduce the sweep after GPU setup, reuse any existing seed-42 files and generate missing sizes. Allow about 38 GB for the six inputs.
+
+```bash
+for size in 100MB 500MB 1GB 5GB 10GB 20GB; do
+  if [ ! -f "${LOGLAB_HOME:-.}/datasets/logs-${size}-42.jsonl" ]; then
+    python -m loglab generate --size "$size" --seed 42 || break
+  fi
+  python -m loglab benchmark --size "$size" --engine both --seed 42 --batch-mb 128 || break
+  python -m loglab report || break
+done
+```
 
 ## License
 
