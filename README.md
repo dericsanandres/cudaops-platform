@@ -85,6 +85,10 @@ This is one recorded 4096×4096 image workload, with one warm-up followed by 20 
 
 CUDA achieved a **1.26× median speedup**, while its measured p95 was slower than CPU. That is useful experimental evidence about this implementation and laptop, not a general CUDA optimization claim. The benchmark records the whole processor execution path, including image decode, Sobel processing, and PNG encode—not kernel time alone.
 
+## CUDA LogLab
+
+[CUDA LogLab](docs/workstreams/cuda-loglab/README.md) benchmarks infrastructure log analysis on synthetic data. Run the DuckDB baseline on a CPU or compare it with RAPIDS cuDF on a compatible NVIDIA GPU.
+
 ## Quick start and API example
 
 Docker Desktop with the WSL2 backend and Compose v2 are required. CUDA execution also needs WSL GPU support and NVIDIA Container Toolkit integration through Docker Desktop.
