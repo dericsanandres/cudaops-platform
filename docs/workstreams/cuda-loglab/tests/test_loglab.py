@@ -5,11 +5,64 @@ import pytest
 from loglab.benchmark import benchmark, report
 from loglab.data import check_input, generate
 from loglab.engines import CuDF, DuckDB, GPUUnavailable, analyze, batches, verify
-from loglab.fixture import fixture
+from loglab.fixture import EXPECTED, fixture
+from loglab.parquet import checked_parquet, convert
 
 
 def test_cpu_known_answers():
     verify(DuckDB())
+
+
+@pytest.fixture
+def converted(tmp_path):
+    source = tmp_path / "logs.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in fixture()))
+    convert(source)
+    return source
+
+
+def test_parquet_answers_and_report(converted):
+    path, seconds = checked_parquet(converted)
+    result = benchmark("cpu", path, 128_000_000)
+    assert result["engines"]["cpu"]["answers"] == EXPECTED
+    result.update(seed=42, format="parquet", conversion_seconds=seconds,
+                  physical_bytes=path.stat().st_size, batch_bytes=None, bytes=converted.stat().st_size)
+    assert "conversion" in report(result)
+    with pytest.raises(FileExistsError):
+        convert(converted)
+
+
+@pytest.mark.parametrize("suffix", [".jsonl", ".parquet"])
+def test_changed_input_rejected(converted, suffix):
+    with converted.with_suffix(suffix).open("ab") as stream:
+        stream.write(b"x")
+    with pytest.raises(ValueError, match="does not match"):
+        checked_parquet(converted)
+
+
+def test_failed_manifest_write_allows_retry(tmp_path, monkeypatch):
+    path = tmp_path / "logs.jsonl"
+    generate(path, 1000, 42)
+
+    def fail_write(self, text):
+        raise OSError("Disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "write_text", fail_write)
+        with pytest.raises(OSError, match="Disk full"):
+            convert(path)
+    convert(path)
+    assert checked_parquet(path)[0].is_file()
+
+
+@pytest.mark.parametrize("suffix", [".jsonl", ".parquet"])
+def test_gpu_pool_matches_known_answers(converted, suffix):
+    result = benchmark("gpu", converted.with_suffix(suffix), 128_000_000, "pool")
+    gpu = result["engines"]["gpu"]
+    if gpu["status"] == "skipped":
+        pytest.skip(gpu["reason"])
+    assert gpu["status"] == "passed", gpu
+    assert gpu["answers"] == EXPECTED
 
 
 def test_gpu_known_answers():

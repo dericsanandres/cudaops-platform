@@ -43,6 +43,104 @@ An unavailable GPU is reported as skipped (exit 2). Execution failures and misma
 
 To scale up, replace `100MB` in both generation and benchmarking commands with `500MB`, `1GB`, `5GB`, `10GB` or `20GB`. Generate one size at a time. Check free space on both the WSL and Windows disks. A custom seed must match across commands.
 
+## Compare memory pooling and Parquet
+
+Use the GPU environment above. JSON Lines and the default cuDF allocator remain the defaults. Run `convert` once per input. It validates the JSON Lines, then writes Snappy Parquet and a checksum manifest beside it. It refuses to replace either file. Keep the original input for verification.
+
+```bash
+python -m loglab benchmark --size 100MB --engine both --allocator pool
+python -m loglab convert --size 100MB
+python -m loglab benchmark --size 100MB --engine both --format parquet
+python -m loglab benchmark --size 100MB --engine both --format parquet --allocator pool
+python -m loglab report
+```
+
+The pool starts with 128 MiB of device memory and can grow. RMM retains memory for reuse until the process exits. Choose `--engine gpu` or `both` for pooling. The CPU environment also supports Parquet conversion and CPU benchmarks without RAPIDS.
+
+DuckDB scans Parquet directly. cuDF reads the four query columns in groups of up to eight row groups (normally 983,040 rows). Use `--batch-mb` only with JSON Lines. Throughput uses the original JSON byte count for both formats. Conversion time covers DuckDB reading JSON and writing Parquet, excluding validation, checksums and engine startup. The CLI checks both files against the manifest before timing. Use trusted local datasets and manifests.
+
+### Reproduce the comparison
+
+Use seed 42. Generate missing inputs before running this loop. The study converts missing Parquet files and reuses verified conversions. It needs a GPU and space for two CUDA contexts. A failed answer check stops the study.
+
+```bash
+for size in 100MB 1GB 5GB; do
+  python -m loglab.study --size "$size" || break
+done
+```
+
+Each size starts separate processes for DuckDB, default cuDF and pooled cuDF. They run one at a time, first on JSON Lines and then on Parquet in that order. Each subsequent round reverses the entire sequence. All six cases must match the first DuckDB JSON result on warm-up and five repeats. The study prints median seconds and saves individual samples and answers to `results/study-*.json`. Its device-wide memory samples include both resident GPU processes. Use isolated benchmark commands above for memory comparisons.
+
+To compare allocation counts, repeat the [Nsight capture](#profile-a-gpu-pass-with-nsight-systems) with `--allocator pool` after `--batch-mb 128` and a fresh output directory. Compare `cuda_api_sum` for the two captures. Use `--format parquet` in place of `--batch-mb 128` to profile Parquet against a DuckDB JSON reference.
+
+### Measured results on the RTX 5060 laptop
+
+On December 29, 2026, DuckDB 2.0.1 and cuDF 26.12.00 ran under WSL2 with Python 3.12.3. All three answers matched for every pass in the table. Each cell is the median of five timed repeats in seconds, excluding the first pass. Lower is better.
+
+| JSON input | DuckDB JSON | cuDF JSON | Pooled cuDF JSON | DuckDB Parquet | cuDF Parquet | Pooled cuDF Parquet | Convert once |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 MB | 0.2549 | 0.2772 | 0.2353 | 0.0159 | 0.0579 | 0.0414 | 0.2985 |
+| 1 GB | 3.4859 | 3.8649 | 3.0228 | 0.1305 | 0.7535 | 0.5088 | 2.3191 |
+| 5 GB | 35.3949 | 41.1567 | 37.4788 | 0.7514 | 3.8189 | 2.3589 | 43.9810 |
+
+**1 GB median query time** (each full block is approximately 0.1 seconds)
+
+```text
+DuckDB JSON          ███████████████████████████████████      3.49 s
+cuDF JSON            ███████████████████████████████████████  3.86 s
+Pooled cuDF JSON     ██████████████████████████████           3.02 s
+DuckDB Parquet       █                                        0.13 s
+cuDF Parquet         ████████                                 0.75 s
+Pooled cuDF Parquet  █████                                    0.51 s
+```
+
+Pooling shortened the median 1 GB JSON pass by 22%. Default cuDF took 3.66–4.94 s and pooled cuDF took 2.70–3.09 s. The corresponding sampled device memory peaks were 1,705 and 2,125 MiB. These samples include other allocations and can miss short peaks. The pool can retain allocations from JSON while reading Parquet.
+
+In separate Nsight Systems captures of the warmed 1 GB JSON pass, default cuDF made 2,056 calls each to `cudaMalloc` and `cudaFree`. Pooled cuDF made zero calls to either during capture. Each trace recorded 1,800 GPU kernels and matched DuckDB. The pool was initialized before capture. This comparison counts runtime calls and does not establish how much elapsed time each call saved.
+
+**When does conversion pay off?** Divide the one-time conversion cost by the median seconds saved per query on the same engine and round up. At 100 MB the estimate is two queries for all three configurations. At 1 GB it is one. For example, DuckDB needed about 2.45 seconds to convert and query once, against 3.49 seconds to read JSON directly. The 1 GB source became a 60.8 MB Parquet file. These estimates assume repeated identical queries and exclude validation, checksum reads and startup. They compare complete reader implementations, including different batching and column selection.
+
+At 5 GB the same calculation gives two queries for each configuration. Treat this estimate cautiously. The single 5 GB conversion overlapped an earlier benchmark and input validation, which could inflate its cost. The timed study ran separately. DuckDB on Parquet had the lowest median at every size tested here.
+
+**5 GB JSON repeat ranges** (seconds, rounded)
+
+```text
+                    0        10        20        30        40        50
+DuckDB                                             |---●-----------|       31.1–47.2
+cuDF                                            |------------●-----------| 28.0–52.9
+Pooled cuDF                        |---------------------●-----------|     15.0–49.2
+```
+
+Dots mark medians. The overlapping ranges leave the 5 GB effect of pooling uncertain. Default cuDF recorded between zero and 3.92 GB of Linux storage reads per repeat. This machine had 7.4 GiB of WSL memory. With that much timing variation, the study stopped before 10 GB and 20 GB. The earlier JSON-only sweep below uses a different protocol.
+
+### Investigate the 5 GB timing spread
+
+On December 29, 2026, three separate conversions of the same seed-42 JSON input took **21.65, 23.46 and 24.24 seconds** with no other LogLab job running. Each used a fresh temporary destination and the standard conversion timer after the source checksum read. DuckDB returned the original study answers for each output. Substituting 23.46 s for the overlapping 43.98 s conversion changes the estimated break-even point from two queries to one for all three configurations at their original medians. The fastest JSON repeats can still favor querying the source directly.
+
+To isolate the file cache, run pooled cuDF alone at 128 MB with one warm-up. Before each pass, either read the file sequentially in 8 MB chunks (P) or ask Linux to discard only that file's cached pages with `POSIX_FADV_DONTNEED` (D). Use D P P D D P P D. Exclude preparation and check each result against DuckDB on the verified Parquet file. Sum host elapsed time in the existing `loglab.read` and `loglab.json` ranges using `time.perf_counter()`. These intervals include allocations and waits.
+
+| Preparation | Linux storage reads per pass | Total seconds, in run order within group | Read range (s) | JSON range (s) |
+| --- | ---: | --- | ---: | ---: |
+| Discard | 5 GB | 24.04, 21.70, 20.95, 15.83 | 7.94–16.66 | 6.27–6.67 |
+| Pre-read | 0 GB | 31.17, 11.64, 12.18, 11.91 | 5.00–23.71 | 5.88–6.46 |
+
+All answers matched. The slowest pass read zero bytes from storage. Its read stage alone took 23.71 seconds. Preparing the cache helped the median but could not explain that outlier.
+
+A separate read-only test scanned the cached source in 128 MB chunks. It alternated Python `read` and `readinto` in the order fresh, reuse, reuse, fresh, repeated twice. Each scan consumed the full file with zero Linux storage reads. Fresh chunks took 2.18–5.62 s and about 1.22 million minor page faults per scan. Reading into one preallocated byte array took 0.84–0.92 s and zero to two minor faults. This test excluded line handling and GPU analysis.
+
+#### Test buffer reuse through cuDF
+
+An in-memory prototype compared the existing reader with a reusable `io.BytesIO` on the same pooled GPU. The prototype preallocated 128 MB plus 1,024 bytes per pass, filled the first 128 MB through `readinto` on a writable view, released the view, appended the remainder of the line when needed, truncated to the valid length and rewound before passing the buffer directly to cuDF. The same buffer served the next batch after aggregation. This changes both the file read and the handoff to cuDF.
+
+Pre-read the source before every pass. Warm each reader once, then use the same alternating order as the read-only test. All ten analyses matched the DuckDB reference and recorded zero storage reads. Timings exclude the pre-read.
+
+| Reader | Four timed passes (s) | Median (s) | Read range (s) | JSON range (s) |
+| --- | --- | ---: | ---: | ---: |
+| Existing | 12.022, 11.928, 17.835, 11.492 | 11.975 | 4.96–10.70 | 5.79–6.27 |
+| Reusable buffer | 4.200, 4.381, 4.408, 5.036 | 4.395 | 0.72–0.77 | 2.96–3.09 |
+
+The prototype reduced median analysis time by **63%** in this cached trial. The earlier mixed-engine study included storage reads and multiple resident processes. Its timings cannot serve as the baseline for this comparison. The default reader remains unchanged. Test uncached reads, batch boundaries and repeated buffer use across cuDF versions before adopting the prototype.
+
 ## The first investigation
 
 Imagine a deployment goes wrong. You have logs from several services and want to know which service started returning errors first and when the failures spread.
