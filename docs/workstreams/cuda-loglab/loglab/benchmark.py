@@ -13,18 +13,18 @@ import psutil
 from .engines import CuDF, DuckDB, GPUUnavailable, analyze, verify
 
 
-def profile_gpu(path, batch_bytes):
+def profile_gpu(path, batch_bytes, allocator="default"):
     """Capture one warmed analysis, excluding reference checks and CUDA startup."""
     try:
         import nvtx
     except ImportError as exc:
         raise GPUUnavailable("Install the GPU requirements for NVTX profiling") from exc
 
-    gpu = CuDF(annotate=nvtx.annotate)
+    gpu = CuDF(annotate=nvtx.annotate, allocator=allocator)
     cpu = DuckDB()
     try:
         verify(cpu)
-        expected = analyze(cpu, path, 128_000_000)
+        expected = analyze(cpu, path.with_suffix(".jsonl"), 128_000_000)
     finally:
         cpu.connection.close()
     verify(gpu)
@@ -85,11 +85,12 @@ def measure(engine, path, batch_bytes):
     return answers, dict(seconds=elapsed, cpu_seconds=cpu_seconds, read_bytes=read_bytes, **peaks)
 
 
-def run_engine(name, path, batch_bytes):
-    engine = {"cpu": DuckDB, "gpu": CuDF}[name]()
+def run_engine(name, path, batch_bytes, allocator="default"):
+    engine = DuckDB() if name == "cpu" else CuDF(allocator=allocator)
     verify(engine)
     record = dict(engine=engine.name, version=engine.version, status="passed", runs=[])
     if isinstance(engine, CuDF):
+        record["allocator"] = allocator
         record["gpu"] = engine.gpu
         record["cuda_runtime"] = engine.runtime.runtimeGetVersion()
         record["cuda_driver_api"] = engine.runtime.driverGetVersion()
@@ -104,7 +105,7 @@ def run_engine(name, path, batch_bytes):
     return record
 
 
-def benchmark(selection, path, batch_bytes):
+def benchmark(selection, path, batch_bytes, allocator="default"):
     cpu = platform.processor()
     if Path("/proc/cpuinfo").exists():
         for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -119,7 +120,7 @@ def benchmark(selection, path, batch_bytes):
     for name in (["cpu", "gpu"] if selection == "both" else [selection]):
         try:
             with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
-                records[name] = pool.submit(run_engine, name, path, batch_bytes).result()
+                records[name] = pool.submit(run_engine, name, path, batch_bytes, allocator).result()
         except GPUUnavailable as exc:
             records[name] = dict(status="skipped", reason=str(exc))
         except Exception as exc:
@@ -133,10 +134,15 @@ def benchmark(selection, path, batch_bytes):
 
 
 def report(result):
+    if result.get("format") == "parquet":
+        layout = (f"Parquet, {result['physical_bytes']:,} stored bytes, "
+                  f"conversion {result['conversion_seconds']:.4f} s excluded")
+    else:
+        layout = f"batch target {result['batch_bytes']:,} bytes"
     lines = [
         "# CUDA LogLab benchmark", "",
         f"Input {result['bytes']:,} bytes, seed {result['seed']}, "
-        f"batch target {result['batch_bytes']:,} bytes.",
+        f"{layout}.",
         f"Python {result['python']}, {result['system']}, {result['cpu']}, "
         f"{result['threads']} logical CPUs, {result['ram'] / 2**30:.1f} GiB RAM.", "",
     ]
@@ -166,6 +172,7 @@ def report(result):
             reads = [run["read_bytes"] for run in repeats]
             lines.append(f"- Linux storage reads per repeat {min(reads):,}–{max(reads):,} bytes")
         if name == "gpu":
+            lines.append(f"- GPU allocator {record.get('allocator', 'default')}")
             lines.append(f"- Sampled device-wide VRAM peak {max(r['vram'] for r in runs) / 2**20:.1f} MiB")
         lines.append("")
     if result.get("comparison") == "matched":

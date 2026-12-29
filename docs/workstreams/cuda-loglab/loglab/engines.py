@@ -38,6 +38,12 @@ class DuckDB:
             columns={"timestamp": "VARCHAR", "service": "VARCHAR",
                      "status": "INTEGER", "error_code": "VARCHAR"},
         )
+        return self.aggregate(rows)
+
+    def parquet(self, path):
+        yield self.aggregate(self.connection.read_parquet(str(path)))
+
+    def aggregate(self, rows):
         return rows.query("logs", """
             SELECT service, left("timestamp", 16), error_code, count(*), min("timestamp")
             FROM logs WHERE status BETWEEN 500 AND 599
@@ -52,7 +58,7 @@ class GPUUnavailable(RuntimeError):
 class CuDF:
     name = "cudf"
 
-    def __init__(self, annotate=nullcontext):
+    def __init__(self, annotate=nullcontext, allocator="default"):
         self.annotate = annotate
         try:
             import cupy
@@ -72,6 +78,13 @@ class CuDF:
             if exc.status not in (35, 100):
                 raise
             raise GPUUnavailable(str(exc)) from exc
+        if allocator == "pool":
+            import rmm
+
+            self.pool = rmm.mr.PoolMemoryResource(
+                rmm.mr.CudaMemoryResource(), initial_pool_size=128 * 2**20
+            )
+            rmm.mr.set_current_device_resource(self.pool)
         try:
             import cudf
         except ModuleNotFoundError as exc:
@@ -88,6 +101,22 @@ class CuDF:
                 dtype={"timestamp": "str", "service": "str", "error_code": "str",
                        "status": "int32", "latency_ms": "int64"},
             )
+        return self.aggregate(frame)
+
+    def parquet(self, path):
+        from pyarrow.parquet import read_metadata
+
+        groups = read_metadata(path).num_row_groups
+        # Eight full groups hold 983,040 rows, close to a 128 MB JSONL batch.
+        for start in range(0, groups, 8):
+            with self.annotate("loglab.parquet"):
+                frame = self.cudf.read_parquet(
+                    str(path), row_groups=list(range(start, min(start + 8, groups))),
+                    columns=["timestamp", "service", "status", "error_code"],
+                )
+            yield self.aggregate(frame)
+
+    def aggregate(self, frame):
         with self.annotate("loglab.aggregate"):
             errors = frame[frame.status.between(500, 599)]
             if not len(errors):
@@ -105,8 +134,11 @@ def analyze(engine, path, batch_bytes):
     counts = Counter()
     codes = Counter()
     first = {}
-    for chunk in batches(path, batch_bytes, engine.annotate):
-        partial = engine.partial(chunk)
+    if path.suffix == ".parquet":
+        partials = engine.parquet(path)
+    else:
+        partials = (engine.partial(chunk) for chunk in batches(path, batch_bytes, engine.annotate))
+    for partial in partials:
         with engine.annotate("loglab.merge"):
             for service, minute, code, count, earliest in partial:
                 counts[service, minute] += count

@@ -127,7 +127,7 @@ DuckDB and cuDF returned identical answers at every size. Each time below is the
 
 At 20 GB, both engines counted **9,269,918** HTTP 5xx responses using 128 MB batches. DuckDB's repeats ranged from 63 to 281 seconds. The faster engine changed with input size, so this sweep leaves the crossover point open.
 
-[Full sweep and memory use](docs/workstreams/cuda-loglab/README.md#full-dataset-sweep) · [Batch tuning](docs/workstreams/cuda-loglab/README.md#choosing-a-gpu-batch-size) · [Nsight profiles](docs/workstreams/cuda-loglab/README.md#profile-a-gpu-pass-with-nsight-systems)
+[Pooling and Parquet results](docs/workstreams/cuda-loglab/README.md#measured-results-on-the-rtx-5060-laptop) · [Full sweep and memory use](docs/workstreams/cuda-loglab/README.md#full-dataset-sweep) · [Batch tuning](docs/workstreams/cuda-loglab/README.md#choosing-a-gpu-batch-size) · [Nsight profiles](docs/workstreams/cuda-loglab/README.md#profile-a-gpu-pass-with-nsight-systems)
 
 ## Kubernetes
 
