@@ -1,43 +1,72 @@
-<div align="center">
-
 # CUDAOps
 
-**A personal CUDA learning lab, wrapped in queues, observability, containers, and Kubernetes.**
+![CUDAOps shows a mountain landscape turning into Sobel edges, then compares DuckDB and cuDF on 10 GB and 20 GB of synthetic logs.](docs/assets/cudaops.gif)
 
-<p>
-  <a href="https://github.com/dericsanandres/cudaops-platform/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/dericsanandres/cudaops-platform/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;style=for-the-badge"></a>
-  <a href="https://github.com/dericsanandres/cudaops-platform/actions/workflows/security.yml"><img alt="CodeQL" src="https://img.shields.io/github/actions/workflow/status/dericsanandres/cudaops-platform/security.yml?branch=main&amp;label=CodeQL&amp;logo=github&amp;logoColor=white&amp;style=for-the-badge"></a>
-  <a href="https://github.com/dericsanandres/cudaops-platform/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/dericsanandres/cudaops-platform?display_name=tag&amp;logo=github&amp;logoColor=white&amp;style=for-the-badge"></a>
-</p>
+**[Quick start](#quick-start) · [Architecture](#architecture) · [CUDA LogLab](#cuda-loglab) · [Benchmarks](#benchmarks) · [Kubernetes](#kubernetes) · [Static banner](docs/assets/cudaops.png)**
 
-<p>
-  <img alt="NVIDIA GeForce RTX 5060 Laptop GPU" src="https://img.shields.io/badge/NVIDIA-RTX%205060%20Laptop%20GPU-76B900?logo=nvidia&amp;logoColor=white&amp;style=for-the-badge">
-  <img alt="ASUS TUF Gaming A16" src="https://img.shields.io/badge/ASUS-TUF%20Gaming%20A16-24292F?logo=asus&amp;logoColor=white&amp;style=for-the-badge">
-  <img alt="CUDA 13.1" src="https://img.shields.io/badge/CUDA-13.1-76B900?logo=nvidia&amp;logoColor=white&amp;style=for-the-badge">
-</p>
+[![CI](https://img.shields.io/github/actions/workflow/status/dericsanandres/cudaops-platform/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/dericsanandres/cudaops-platform/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dericsanandres/cudaops-platform?display_name=tag&color=91c93a)](https://github.com/dericsanandres/cudaops-platform/releases/latest)
 
-</div>
+I built CUDAOps to learn what happens around a CUDA kernel on a laptop GPU. How does a job reach the GPU? Can the CPU produce exactly the same answer? When does the time spent moving and parsing data outweigh the benefit of GPU execution?
 
-CUDAOps began as my hands-on way to learn CUDA on a laptop GPU. I wanted to understand more than a standalone kernel, so I put a small deterministic image processor behind an API and then followed the job through Redis, a worker, shared storage, metrics, containers, and Kubernetes. It is an engineering experiment, not a production product or a performance showcase.
+| Experiment | What you can try | Stack |
+| --- | --- | --- |
+| [Image processing](#quick-start) | Upload a photo, follow the job through a queue and download a PNG of its edges. | Go, Redis Streams, C++, CUDA |
+| [CUDA LogLab](#cuda-loglab) | Investigate synthetic HTTP failures and compare CPU and GPU answers across six dataset sizes. | Python, DuckDB, RAPIDS cuDF, Nsight Systems |
 
-The repository also includes shared [Codex instructions](AGENTS.md) and a [Claude Code entry point](CLAUDE.md) for AI-assisted development. They give coding agents the same project constraints and verification steps, while keeping the work reviewable. The workload is Sobel image processing; it does not train or serve an AI model.
+## Quick start
 
-## Why I built this
+Run the image service from the repository root. The tested setup uses Docker Desktop with Compose v2 and the WSL2 backend. For GPU execution, follow the [Windows and WSL2 setup guide](docs/setup-wsl.md) to configure NVIDIA GPU access. Keep the display driver on Windows.
 
-Running a CUDA kernel answered only the first question: could I make useful work happen on the GPU? The more interesting learning came from the boundaries around it—choosing CPU or CUDA, keeping outputs identical, recovering interrupted jobs, observing fallbacks and retries, packaging the runtime, and deploying the same flow elsewhere.
+Choose one startup command. Use the default stack on a machine with a compatible NVIDIA GPU.
 
-Sobel edge detection keeps the compute step easy to inspect. The rest of the repository lets me explore how GPU work behaves as part of a service.
+```bash
+docker compose up --build
+```
 
-## What the project does
+For CPU-only execution, include the Compose override.
 
-- Accepts one PNG or JPEG through an HTTP API.
-- Queues the job in Redis Streams and stores files on a shared volume.
-- Runs deterministic Sobel edge detection on CUDA, on CPU, or with automatic CPU fallback.
-- Returns a PNG and reports the requested device, device used, fallback state, and timing.
-- Exposes Prometheus metrics and a provisioned Grafana dashboard.
-- Packages the API and worker as containers and deploys them with a Helm chart.
+```bash
+docker compose -f compose.yaml -f compose.cpu.yaml up --build
+```
 
-## How a job moves through the system
+See [the example environment file](.env.example) for configuration options. The API listens at `http://localhost:8080`. Prometheus runs on port `9090` and Grafana on port `3000`.
+
+### Submit an image
+
+In a second Bash terminal, use `curl` and `jq` to submit one PNG or JPEG up to 20 MiB. The example uses the static banner as input. Replace it with your own photo to try a different image.
+
+```bash
+(
+  set -euo pipefail
+  api=http://localhost:8080
+  curl -fsS "$api/readyz"
+  job=$(curl -fsS -F image=@docs/assets/cudaops.png -F device=auto "$api/v1/jobs")
+  url="$api$(jq -er .status_url <<< "$job")"
+  for attempt in {1..60}; do
+    job=$(curl -fsS "$url")
+    case "$(jq -r .status <<< "$job")" in
+      succeeded)
+        jq '{requested_device, used_device, fallback_used, queue_ms, processing_ms}' <<< "$job"
+        curl -fsS "$url/result" -o edges.png
+        exit 0
+        ;;
+      failed) jq . <<< "$job" >&2; exit 1 ;;
+    esac
+    sleep 1
+  done
+  echo "Still waiting for $url" >&2
+  exit 1
+)
+```
+
+Open `edges.png` to see the result. The banner uses green to highlight edges in the animation. The processor returns a grayscale edge map.
+
+Use `device=cpu` or `device=cuda` to request a specific path. With `auto`, the worker falls back to CPU when CUDA is unavailable. An explicit CUDA request fails without a compatible device. A processing error after CUDA starts also fails the job.
+
+## Architecture
+
+The API writes the upload to shared storage and queues its metadata in Redis Streams. The worker reads the image, runs the Sobel processor and writes the result to the same volume. The API serves the PNG once the job succeeds.
 
 ```mermaid
 flowchart LR
@@ -56,76 +85,69 @@ flowchart LR
   Grafana[Grafana] -->|query| Prometheus
 ```
 
-The API and worker exchange job metadata through Redis rather than image bytes. Both mount the same storage, so an accepted upload and its final PNG remain available to the API throughout the job lifecycle.
-
-## Hardware and development environment
-
-The validated machine is an **ASUS TUF Gaming A16 FA608UM** with an **NVIDIA GeForce RTX 5060 Laptop GPU**, **8 GB VRAM**, and compute capability **12.0**. The CUDA processor targets **`sm_120`** and was accepted with **CUDA Toolkit 13.1** under Ubuntu 24.04 on WSL2.
-
-The [Windows and WSL setup guide](docs/setup-wsl.md) records the pinned toolchain and preserves the important driver boundary: the Windows NVIDIA display driver is projected into WSL, so a Linux display driver should not be installed there.
-
-## Proof it works
-
-The [verification evidence](docs/verification.md) separates checks anyone can reproduce from results recorded on the local GPU and CPU-only Kubernetes environments. In short:
-
-- GitHub Actions passes Go race tests and vet, CPU processor tests, invalid-input and fallback checks, Compose/container checks, Helm validation, and CodeQL analysis.
-- Local acceptance covers PNG and JPEG jobs, byte-identical CPU/CUDA output, worker interruption recovery, retry limits, validation errors, Prometheus, and Grafana.
-- The v0.2.0 API and worker images were published to GHCR, pulled publicly, and exercised in a CPU-only kind cluster.
-
-GPU scheduling in Kubernetes and Prometheus Operator alert routing have not been tested.
-
-## Honest benchmark results
-
-This is one recorded 4096×4096 image workload, with one warm-up followed by 20 measured runs per device:
-
-| Device | Median | p95 |
-|---|---:|---:|
-| CPU | 6715.079 ms | 7613.211 ms |
-| CUDA | 5328.524 ms | 8123.004 ms |
-
-CUDA achieved a **1.26× median speedup**, while its measured p95 was slower than CPU. That is useful experimental evidence about this implementation and laptop, not a general CUDA optimization claim. The benchmark records the whole processor execution path, including image decode, Sobel processing, and PNG encode—not kernel time alone.
+Prometheus scrapes the API and worker. The provisioned Grafana dashboard shows throughput, failures, queue latency, processing time and fallbacks. See the [worker failure runbook](docs/runbooks/worker-failures.md) for recovery steps.
 
 ## CUDA LogLab
 
-[CUDA LogLab](docs/workstreams/cuda-loglab/README.md) benchmarks infrastructure log analysis on synthetic data. Run the DuckDB baseline on a CPU or compare it with RAPIDS cuDF on a compatible NVIDIA GPU.
+LogLab runs independently of the image service. It reads synthetic JSON Lines and answers three questions about HTTP 5xx responses.
 
-## Quick start and API example
+1. How many errors did each service return per UTC minute?
+2. When did each service first return an error?
+3. Which three application error codes occurred most often?
 
-Docker Desktop with the WSL2 backend and Compose v2 are required. CUDA execution also needs WSL GPU support and NVIDIA Container Toolkit integration through Docker Desktop.
+Start with the [CPU baseline](docs/workstreams/cuda-loglab/README.md#run-the-cpu-baseline) or [compare both engines](docs/workstreams/cuda-loglab/README.md#compare-with-the-gpu). The runner checks hand-calculated answers and merges partial results across batches so the input can exceed GPU memory.
 
-```bash
-cp .env.example .env
-docker compose up --build
-```
+## Benchmarks
 
-The API listens at `http://localhost:8080`, Prometheus at `http://localhost:9090`, and Grafana at `http://localhost:3000` (`admin` / `cudaops`). Submit a job and retrieve its result:
+I ran these experiments on an **ASUS TUF Gaming A16 FA608UM** with an AMD Ryzen 7 260 and an **NVIDIA GeForce RTX 5060 Laptop GPU with 8 GB of VRAM** under Ubuntu 24.04 on WSL2. The image processor targets `sm_120` (compute capability 12.0) and was validated with CUDA Toolkit 13.1.
 
-```bash
-job=$(curl -fsS -F image=@photo.jpg -F device=auto http://localhost:8080/v1/jobs)
-id=$(printf '%s' "$job" | jq -r .id)
-curl -fsS "http://localhost:8080/v1/jobs/$id"
-curl -fS "http://localhost:8080/v1/jobs/$id/result" -o edges.png
-```
+### Sobel image processing
 
-The status response includes `requested_device`, `used_device`, and `fallback_used`. To run without GPU access:
+For one 4096 × 4096 image, CUDA achieved a **1.26× median speedup**. CPU had the lower p95. Timings include image decode, Sobel processing and PNG encoding, with one warm-up and 20 measured runs per device.
 
-```bash
-docker compose -f compose.yaml -f compose.cpu.yaml up --build
-```
+| Device | Median | p95 |
+| --- | ---: | ---: |
+| CPU | 6715.079 ms | **7613.211 ms** |
+| CUDA | **5328.524 ms** | 8123.004 ms |
 
-## Kubernetes and published images
+[Reproduce the image benchmark](docs/verification.md#honest-benchmark-record)
 
-The Phase II Helm chart deploys the API, worker, Redis, and shared job storage. The [Kubernetes guide](docs/deploy-kubernetes.md) covers RWX storage, GPU scheduling, immutable image configuration, CPU-only deployment, and the optional Prometheus Operator resources.
+### Synthetic log analysis
 
-Release v0.2.0 is public at:
+DuckDB and cuDF returned identical answers at every size. Each time below is the median of five repeats after a separate first run. Lower is faster.
+
+| Input | CPU · DuckDB | GPU · cuDF |
+| --- | ---: | ---: |
+| 100 MB | 0.380 s | **0.305 s** |
+| 500 MB | **1.322 s** | 2.040 s |
+| 1 GB | **2.746 s** | 3.734 s |
+| 5 GB | 40.377 s | **32.298 s** |
+| 10 GB | **26.461 s** | 35.193 s |
+| 20 GB | 181.431 s | **147.802 s** |
+
+At 20 GB, both engines counted **9,269,918** HTTP 5xx responses using 128 MB batches. DuckDB's repeats ranged from 63 to 281 seconds. The faster engine changed with input size, so this sweep leaves the crossover point open.
+
+[Full sweep and memory use](docs/workstreams/cuda-loglab/README.md#full-dataset-sweep) · [Batch tuning](docs/workstreams/cuda-loglab/README.md#choosing-a-gpu-batch-size) · [Nsight profiles](docs/workstreams/cuda-loglab/README.md#profile-a-gpu-pass-with-nsight-systems)
+
+## Kubernetes
+
+The [Helm deployment guide](docs/deploy-kubernetes.md) covers the API, worker, Redis, shared storage, GPU scheduling and optional Prometheus Operator resources. The chart defaults to the published v0.2.0 images.
 
 - `ghcr.io/dericsanandres/cudaops-platform-api:0.2.0`
 - `ghcr.io/dericsanandres/cudaops-platform-worker:0.2.0`
 
-The chart defaults to these repositories and its `appVersion`, currently `0.2.0`. Exact digests and the post-release kind acceptance record are in [verification evidence](docs/verification.md) and the [v0.2.0 release notes](docs/releases/v0.2.0.md).
+The [release notes](docs/releases/v0.2.0.md) and [verification record](docs/verification.md) include image digests and CPU-only kind acceptance.
 
-## Current limitations
+## Verification and limits
 
-One worker processes one image at a time. There is no authentication, cancellation, retention policy, web UI, distributed tracing, or remote GPU CI. The bundled Redis is not a production topology. Terraform, cluster-managed GPU telemetry, GPU Kubernetes acceptance, Prometheus Operator alert routing, SLO enforcement, and additional image operations remain deferred.
+- **Platform CI** runs Go race tests and vet, CPU processor tests, invalid-input and fallback checks, container smoke tests and Helm validation.
+- **Local acceptance** covers byte-identical CPU and CUDA image output, PNG and JPEG uploads, worker interruption recovery, retry limits, Prometheus and Grafana. LogLab GPU benchmarks and profiles also run locally.
+- **Deployment limits** include one image per worker at a time, a single Redis instance and no authentication, cancellation or retention policy. GPU scheduling in Kubernetes and Prometheus Operator alert routing remain unverified.
+
+For development guidance, see [AGENTS.md](AGENTS.md) and the [Claude Code entry point](CLAUDE.md).
+
+## License
+
+[Platform license](LICENSE) · [CUDA LogLab license and attribution](docs/workstreams/cuda-loglab/LICENSE)
 
 CUDAOps is an independent learning project and is not affiliated with, sponsored by, or endorsed by NVIDIA or ASUS. NVIDIA, GeForce, CUDA, ASUS, and TUF names and logos are trademarks of their respective owners.
